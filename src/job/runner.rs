@@ -319,6 +319,11 @@ impl<M: MonteCarlo> Runner<M> {
             };
             let cp = o.checkpoint_dir.as_ref().map(|d| checkpoint_path(d, i));
             let mut last_checkpoint = Instant::now();
+            // Renewing a claim costs several filesystem round trips (read, temp write,
+            // fsync, rename, read); on a shared parallel filesystem doing that every sweep
+            // starves the ranks, so renew only a small fraction of the staleness window.
+            let renew_every = self.stale_claim_after / 20;
+            let mut last_renew: Option<Instant> = None;
             let run = run_task::<M, _>(
                 &job.tasks[i],
                 TaskRuntime {
@@ -333,7 +338,11 @@ impl<M: MonteCarlo> Runner<M> {
                 },
                 |state, model, used, final_checkpoint| {
                     if let Some(claim) = claim.as_ref() {
-                        self.renew_claim(claim)?;
+                        let due = last_renew.is_none_or(|t| t.elapsed() >= renew_every);
+                        if due || final_checkpoint {
+                            self.renew_claim(claim)?;
+                            last_renew = Some(Instant::now());
+                        }
                     }
                     let duration_due = checkpoint_interval_time
                         .is_some_and(|interval| last_checkpoint.elapsed() >= interval);
