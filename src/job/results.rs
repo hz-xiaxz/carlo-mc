@@ -34,7 +34,7 @@ pub struct TaskResult<P, E = Estimate> {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, f64>,
     /// Raw completed internal-bin averages per observable (for diagnostics/re-analysis).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub measurement_bins: BTreeMap<String, Vec<f64>>,
 }
 /// One rank's contribution to a job, serializable to JSON or HDF5.
@@ -103,6 +103,18 @@ impl<P: Serialize + DeserializeOwned, E: ResultEstimate> JobResult<P, E> {
             add_bytes(path, &mut result_group, "task", &task)?;
             add_u64(&mut result_group, "index", to_u64(path, result.task_index)?);
             add_u8(&mut result_group, "completed", u8::from(result.completed));
+            // Optional per-task data: written only when present, so results without
+            // metadata or raw bins keep the original layout.
+            if !result.metadata.is_empty() {
+                let bytes = serde_json::to_vec(&result.metadata)
+                    .map_err(|error| GenericJobError::json(Some(path), error))?;
+                add_bytes(path, &mut result_group, "metadata", &bytes)?;
+            }
+            if !result.measurement_bins.is_empty() {
+                let bytes = serde_json::to_vec(&result.measurement_bins)
+                    .map_err(|error| GenericJobError::json(Some(path), error))?;
+                add_bytes(path, &mut result_group, "measurement_bins", &bytes)?;
+            }
 
             let mut progress = result_group.create_group("progress");
             add_u64(
@@ -172,12 +184,31 @@ impl<P: Serialize + DeserializeOwned, E: ResultEstimate> JobResult<P, E> {
                 return Err(schema(path, "invalid four-digit result task sequence"));
             }
             let base = format!("tasks/{group_name}");
-            exact_group(
-                path,
-                group(path, &file, &base)?,
-                &["completed", "index", "task"],
-                &["observables", "progress"],
-            )?;
+            let task_group = group(path, &file, &base)?;
+            let present = task_group.datasets().map_err(|error| GenericJobError::Hdf5 {
+                path: path.into(),
+                reason: error.to_string(),
+            })?;
+            let has_metadata = present.iter().any(|name| name == "metadata");
+            let has_bins = present.iter().any(|name| name == "measurement_bins");
+            let mut expected = vec!["completed", "index", "task"];
+            if has_metadata {
+                expected.push("metadata");
+            }
+            if has_bins {
+                expected.push("measurement_bins");
+            }
+            exact_group(path, task_group, &expected, &["observables", "progress"])?;
+            let metadata: BTreeMap<String, f64> = if has_metadata {
+                read_json(path, &file, &format!("{base}/metadata"))?
+            } else {
+                BTreeMap::new()
+            };
+            let measurement_bins: BTreeMap<String, Vec<f64>> = if has_bins {
+                read_json(path, &file, &format!("{base}/measurement_bins"))?
+            } else {
+                BTreeMap::new()
+            };
             let task_index = read_usize(path, &file, &format!("{base}/index"))?;
             let task: Task<P> = read_json(path, &file, &format!("{base}/task"))?;
             exact_group(
@@ -234,8 +265,8 @@ impl<P: Serialize + DeserializeOwned, E: ResultEstimate> JobResult<P, E> {
                     &format!("{base}/progress/measurement_sweeps"),
                 )?,
                 completed,
-                metadata: BTreeMap::new(),
-                measurement_bins: BTreeMap::new(),
+                metadata,
+                measurement_bins,
             });
         }
         let result = Self {
@@ -524,6 +555,27 @@ mod tests {
         assert_eq!(JobResult::read_json(&j).unwrap(), r);
         assert_eq!(JobResult::read_hdf5(&h).unwrap(), r);
         fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn metadata_and_measurement_bins_roundtrip() {
+        let directory = temp_dir("results-bins-roundtrip");
+        let mut task = task_result(0, Task::new("t", P(1)).sweeps(4).binsize(2));
+        task.observables.insert("v".into(), estimate());
+        task.metadata.insert("acceptance".into(), 0.25);
+        task.measurement_bins.insert("v".into(), vec![1.5, 0.1 + 0.2]);
+        let result = JobResult {
+            job_name: "j".into(),
+            rank: 0,
+            world_size: 1,
+            tasks: vec![task],
+        };
+        let json = directory.join("r.json");
+        let h5 = directory.join("r.h5");
+        result.write_json(&json).unwrap();
+        result.write_hdf5(&h5).unwrap();
+        assert_eq!(JobResult::read_json(&json).unwrap(), result);
+        assert_eq!(JobResult::read_hdf5(&h5).unwrap(), result);
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn result_hdf5_has_strict_structure_and_roundtrips() {
