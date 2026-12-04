@@ -185,10 +185,12 @@ impl<P: Serialize + DeserializeOwned, E: ResultEstimate> JobResult<P, E> {
             }
             let base = format!("tasks/{group_name}");
             let task_group = group(path, &file, &base)?;
-            let present = task_group.datasets().map_err(|error| GenericJobError::Hdf5 {
-                path: path.into(),
-                reason: error.to_string(),
-            })?;
+            let present = task_group
+                .datasets()
+                .map_err(|error| GenericJobError::Hdf5 {
+                    path: path.into(),
+                    reason: error.to_string(),
+                })?;
             let has_metadata = present.iter().any(|name| name == "metadata");
             let has_bins = present.iter().any(|name| name == "measurement_bins");
             let mut expected = vec!["completed", "index", "task"];
@@ -562,7 +564,8 @@ mod tests {
         let mut task = task_result(0, Task::new("t", P(1)).sweeps(4).binsize(2));
         task.observables.insert("v".into(), estimate());
         task.metadata.insert("acceptance".into(), 0.25);
-        task.measurement_bins.insert("v".into(), vec![1.5, 0.1 + 0.2]);
+        task.measurement_bins
+            .insert("v".into(), vec![1.5, 0.1 + 0.2]);
         let result = JobResult {
             job_name: "j".into(),
             rank: 0,

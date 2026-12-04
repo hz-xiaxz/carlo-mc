@@ -221,6 +221,7 @@ pub(crate) struct TaskRuntime<'a> {
     pub allow_different_rank: bool,
     pub sweep_budget: usize,
     pub deadline: Option<Instant>,
+    pub stop: Option<&'a super::StopFlag>,
 }
 
 /// Return type of [`run_task`]: the task's result and the number of sweeps it used.
@@ -294,6 +295,7 @@ where
         && runtime
             .deadline
             .is_none_or(|deadline| Instant::now() < deadline)
+        && !runtime.stop.is_some_and(|flag| flag.is_set())
     {
         model
             .sweep(&mut context)
@@ -318,6 +320,7 @@ where
         && runtime
             .deadline
             .is_none_or(|deadline| Instant::now() < deadline)
+        && !runtime.stop.is_some_and(|flag| flag.is_set())
     {
         model
             .sweep(&mut context)

@@ -14,9 +14,42 @@ use std::{
     fmt, fs,
     marker::PhantomData,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+/// Cooperative stop request shared between threads.
+///
+/// A run whose [`RunOptions::stop`] flag is raised finishes the current sweep, writes a
+/// checkpoint (when a checkpoint directory is set), releases its dynamic claim, and
+/// returns with [`RunResult::stopped_early`] set. Nothing is lost: the task resumes from
+/// that checkpoint on the next run that claims it. Two flags compare equal only if they
+/// are the same shared flag.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+impl StopFlag {
+    /// Creates a new, lowered flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Raises the flag.
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    /// Whether the flag has been raised.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+impl PartialEq for StopFlag {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for StopFlag {}
+
 /// Per-run configuration passed to [`Runner::run`].
 ///
 /// This can be constructed with `RunOptions::default()` and then customized, or built
@@ -40,6 +73,8 @@ pub struct RunOptions {
     pub deadline: Option<Duration>,
     /// Wall-clock checkpoint interval for this run. `Some` overrides the `Runner` default.
     pub checkpoint_interval_time: Option<Duration>,
+    /// Cooperative stop request; see [`StopFlag`].
+    pub stop: Option<StopFlag>,
 }
 /// The result of a single [`Runner::run`] invocation.
 ///
@@ -254,6 +289,10 @@ impl<M: MonteCarlo> Runner<M> {
         self.scheduling = Scheduling::Dynamic;
         self
     }
+    /// The task-to-rank assignment strategy in use.
+    pub fn scheduling_mode(&self) -> Scheduling {
+        self.scheduling
+    }
     /// Selects the task-to-rank assignment strategy.
     #[must_use]
     pub fn scheduling(mut self, s: Scheduling) -> Self {
@@ -303,7 +342,10 @@ impl<M: MonteCarlo> Runner<M> {
         let mut stopped = false;
         let mut static_indices = (0..job.tasks.len()).filter(|i| i % a.world_size == a.rank);
         loop {
-            if budget == 0 || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if budget == 0
+                || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || o.stop.as_ref().is_some_and(StopFlag::is_set)
+            {
                 stopped = true;
                 break;
             }
@@ -335,6 +377,7 @@ impl<M: MonteCarlo> Runner<M> {
                     allow_different_rank: self.scheduling == Scheduling::Dynamic,
                     sweep_budget: budget,
                     deadline,
+                    stop: o.stop.as_ref(),
                 },
                 |state, model, used, final_checkpoint| {
                     if let Some(claim) = claim.as_ref() {
@@ -399,6 +442,30 @@ impl<M: MonteCarlo> Runner<M> {
             stopped_early: stopped,
         })
     }
+    /// Counts the tasks of `job` that a dynamic run could claim right now: tasks with no
+    /// done marker whose claim is absent or stale.
+    pub fn claimable_tasks(
+        &self,
+        job: &Job<M>,
+        checkpoint_dir: &Path,
+    ) -> Result<usize, GenericJobError> {
+        ensure_safe_directory(checkpoint_dir)?;
+        let mut n = 0;
+        for i in 0..job.tasks.len() {
+            if done_path(checkpoint_dir, i, 0).exists() {
+                continue;
+            }
+            let path = claim_path(checkpoint_dir, i, 0);
+            match read_claim(&path)? {
+                None => n += 1,
+                Some(claim) => {
+                    n += usize::from(claim_is_stale(&path, &claim, self.stale_claim_after)?)
+                }
+            }
+        }
+        Ok(n)
+    }
+
     fn claim_one(
         &self,
         job: &Job<M>,
@@ -830,6 +897,7 @@ mod tests {
             sweep_limit: _,
             deadline: _,
             checkpoint_interval_time: _,
+            stop: _,
         } = RunOptions::default();
     }
     #[test]

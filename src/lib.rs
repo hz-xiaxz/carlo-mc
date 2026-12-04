@@ -93,7 +93,7 @@ pub mod prelude {
         merge_results_to_hdf5, merge_results_to_json, merge_results_with_scheduling, result_path,
         task_path, BinnedEstimate, CheckpointState, CompactAccumulator, Context, DeterministicRng,
         Estimate, Evaluator, GenericJobError, Job, JobAssignment, MonteCarlo, Params, ParamsError,
-        RestoredState, ResultEstimate, RunOptions, RunResult, Runner, RunnerDurationConfig,
-        Scheduling, Task, TaskMaker, TaskResult,
+        Pool, PoolOptions, RestoredState, ResultEstimate, RunOptions, RunResult, Runner,
+        RunnerDurationConfig, Scheduling, StopFlag, Task, TaskMaker, TaskResult,
     };
 }

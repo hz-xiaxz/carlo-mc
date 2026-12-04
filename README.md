@@ -121,6 +121,23 @@ be `Serialize + DeserializeOwned` so it can be checkpointed. `Error` must implem
 Detect your rank from the environment with `JobAssignment::from_env()`, which understands
 common SLURM/MPI variables (`SLURM_PROCID`, `OMPI_COMM_WORLD_RANK`, …).
 
+### Load-aware pool on a shared machine
+
+`Pool` runs many dynamic-scheduling workers as threads of one process and keeps the
+number of workers at `cores - (runnable threads of other processes) - margin` (Linux
+`/proc/stat`), clamped to `[min_workers, max_workers]`; an optional `cap_file` changes
+the maximum at runtime. Shrinking is cooperative: a worker's `StopFlag` makes it finish
+its sweep, checkpoint, and release its claim, so the task resumes at once on another
+worker and no sweeps are lost.
+
+```rust
+let runner = Runner::<MyModel>::new().dynamic();
+let result = Pool::new(&runner, PoolOptions { margin: 4, ..PoolOptions::default() })
+    .run(&job, &RunOptions { checkpoint_dir: Some("ckpt".into()), ..RunOptions::default() })?;
+```
+
+A `StopFlag` can also be passed to any single run through `RunOptions::stop`.
+
 ## Checkpointing & resume
 
 ```rust
@@ -146,7 +163,9 @@ let resumed = Runner::new().run(
 ```
 
 Resume restores the model, the RNG position, and the accumulated observables, so the resumed
-result matches an uninterrupted run bit-for-bit.
+result matches an uninterrupted run bit-for-bit. Datasets of 4 KiB or more (serialized model state, raw bins) are
+stored chunked with the standard HDF5 deflate filter (plus shuffle for `f64` arrays), so
+files stay readable by h5py and the HDF5 C library.
 
 ## Merging results
 
