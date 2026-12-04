@@ -264,28 +264,38 @@ pub(crate) fn durable_remove_if_exists(path: &Path) -> Result<bool, GenericJobEr
     Ok(true)
 }
 
+/// Creates `path` with `bytes` only if it does not exist yet; returns whether it did.
+///
+/// The content is written and synced to a unique temporary file first and then
+/// published with a hard link, which fails if `path` already exists. Readers therefore
+/// never observe a partially written file (a plain `create_new` + write leaves a window
+/// in which concurrent readers see an empty claim).
 pub(crate) fn exclusive_write(path: &Path, bytes: &[u8]) -> Result<bool, GenericJobError> {
     let parent = safe_parent(path)?;
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(error) => return Err(GenericJobError::io("create task claim", path, error)),
-    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| GenericJobError::UnsafePath(path.display().to_string()))?;
+    let prefix = name.to_string_lossy();
+    let (tmp, mut file) = create_unique_temporary(parent, &prefix)?;
     let result = (|| {
         file.write_all(bytes)
-            .map_err(|error| GenericJobError::io("write task claim", path, error))?;
+            .map_err(|error| GenericJobError::io("write task claim", &tmp, error))?;
         file.flush()
             .and_then(|_| file.sync_all())
-            .map_err(|error| GenericJobError::io("sync task claim", path, error))?;
+            .map_err(|error| GenericJobError::io("sync task claim", &tmp, error))?;
+        drop(file);
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(GenericJobError::io("publish task claim", path, error)),
+        }
         File::open(parent)
             .and_then(|directory| directory.sync_all())
-            .map_err(|error| GenericJobError::io("sync parent directory", parent, error))
+            .map_err(|error| GenericJobError::io("sync parent directory", parent, error))?;
+        Ok(true)
     })();
-    if result.is_err() {
-        drop(file);
-        let _ = fs::remove_file(path);
-    }
-    result.map(|()| true)
+    let _ = fs::remove_file(&tmp);
+    result
 }
 #[cfg(test)]
 pub(crate) fn temp_dir(label: &str) -> PathBuf {
