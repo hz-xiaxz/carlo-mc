@@ -162,10 +162,12 @@ pub(crate) fn write_checkpoint<P: Serialize>(
     for (index, (name, accumulator)) in checkpoint.observables.iter().enumerate() {
         let mut observable = observables.create_group(&format!("observable{index:04}"));
         add_utf8(path, &mut observable, "name", name)?;
-        observable
-            .create_dataset("internal_bins")
-            .with_f64_data(&accumulator.internal_bins)
-            .with_shape(&[to_u64(path, accumulator.internal_bins.len())?]);
+        add_f64_array(
+            path,
+            &mut observable,
+            "internal_bins",
+            &accumulator.internal_bins,
+        )?;
         add_f64(&mut observable, "pending_sum", accumulator.pending_sum);
         add_u64(
             &mut observable,
@@ -581,16 +583,49 @@ pub(crate) fn add_utf8(
     add_bytes(path, group, name, value.as_bytes())
 }
 
+/// Datasets with at least this many bytes are stored chunked and deflate-compressed;
+/// smaller ones stay contiguous (chunking overhead would outweigh the gain).
+pub(crate) const COMPRESS_MIN_BYTES: usize = 4096;
+/// Chunk size for compressed datasets, in bytes.
+const CHUNK_BYTES: usize = 1 << 20;
+/// Deflate level: 4 keeps checkpoint writes fast while still compressing JSON ~5-10x.
+const DEFLATE_LEVEL: u32 = 4;
+
 pub(crate) fn add_bytes(
     path: &Path,
     group: &mut hdf5_pure::GroupBuilder,
     name: &str,
     value: &[u8],
 ) -> Result<(), GenericJobError> {
-    group
-        .create_dataset(name)
+    let dataset = group.create_dataset(name);
+    dataset
         .with_u8_data(value)
         .with_shape(&[to_u64(path, value.len())?]);
+    if value.len() >= COMPRESS_MIN_BYTES {
+        dataset
+            .with_chunks(&[to_u64(path, value.len().min(CHUNK_BYTES))?])
+            .with_deflate(DEFLATE_LEVEL);
+    }
+    Ok(())
+}
+
+/// A 1-D f64 dataset, shuffled and deflate-compressed when large.
+pub(crate) fn add_f64_array(
+    path: &Path,
+    group: &mut hdf5_pure::GroupBuilder,
+    name: &str,
+    value: &[f64],
+) -> Result<(), GenericJobError> {
+    let dataset = group.create_dataset(name);
+    dataset
+        .with_f64_data(value)
+        .with_shape(&[to_u64(path, value.len())?]);
+    if value.len() * 8 >= COMPRESS_MIN_BYTES {
+        dataset
+            .with_chunks(&[to_u64(path, value.len().min(CHUNK_BYTES / 8))?])
+            .with_shuffle()
+            .with_deflate(DEFLATE_LEVEL);
+    }
     Ok(())
 }
 
@@ -723,6 +758,37 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    #[test]
+    fn large_checkpoint_is_compressed_and_roundtrips() {
+        let directory = temp_dir("checkpoint-compressed");
+        let path = directory.join("checkpoint.h5");
+        let mut expected = checkpoint();
+        // ~2 MB of JSON (more than one chunk) plus 20k bins
+        let ops: Vec<u32> = (0..300_000u32)
+            .map(|i| (i * 2_654_435_761u32) >> 12)
+            .collect();
+        expected.model = serde_json::json!({ "ops": ops });
+        let bins: Vec<f64> = (0..20_000)
+            .map(|i| 1.0 + (i as f64 * 0.37).sin() * 1e-3)
+            .collect();
+        let acc = expected.observables.get_mut("energy/value").unwrap();
+        acc.internal_bins = bins;
+        acc.total_count = 2 * acc.internal_bins.len() + 1;
+        expected.measurement_sweeps = acc.total_count;
+        expected.task = expected.task.clone().sweeps(50_000);
+        let raw = serde_json::to_vec(&expected.model).unwrap().len() + 8 * 20_000;
+        write_checkpoint(&path, &expected).unwrap();
+        let size = fs::metadata(&path).unwrap().len() as usize;
+        assert!(
+            size * 2 < raw,
+            "checkpoint not compressed: {size} bytes vs {raw} raw"
+        );
+        let restored: Checkpoint<()> = read_checkpoint(&path).unwrap();
+        assert_eq!(restored.model, expected.model);
+        assert_eq!(restored.observables, expected.observables);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
