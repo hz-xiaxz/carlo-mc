@@ -11,7 +11,7 @@ readme = "README.md"
 include = ["Cargo.toml", "README.md", "LICENSE", "src/lib.rs", "src/job.rs", "src/job/estimate.rs", "src/job/model.rs", "src/job/simulation.rs", "src/job/config.rs", "src/job/checkpoint.rs", "src/job/runner.rs", "src/job/results.rs", "src/job/paths.rs", "src/job/pool.rs", "examples/*.rs"]
 
 [dependencies]
-hdf5-pure = "0.34.0"
+hdf5-pure = "0.48.0"
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

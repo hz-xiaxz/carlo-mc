@@ -565,7 +565,10 @@ pub(crate) fn numbered_groups(
     group: &Group,
     prefix: &str,
 ) -> Result<Vec<String>, GenericJobError> {
-    let groups = group.groups().map_err(|error| hdf5(path, error))?;
+    let mut groups = group.groups().map_err(|error| hdf5(path, error))?;
+    // groups() lists links in storage order, which is not name order once a group
+    // switches to dense link storage (many members), so sort before checking.
+    groups.sort_unstable();
     for (index, name) in groups.iter().enumerate() {
         if index > 9_999 || name != &format!("{prefix}{index:04}") {
             return Err(schema(path, "invalid four-digit HDF5 group sequence"));
@@ -589,7 +592,7 @@ pub(crate) const COMPRESS_MIN_BYTES: usize = 4096;
 /// Chunk size for compressed datasets, in bytes.
 const CHUNK_BYTES: usize = 1 << 20;
 /// Deflate level: 4 keeps checkpoint writes fast while still compressing JSON ~5-10x.
-const DEFLATE_LEVEL: u32 = 4;
+const DEFLATE_LEVEL: hdf5_pure::DeflateLevel = hdf5_pure::DeflateLevel::Four;
 
 pub(crate) fn add_bytes(
     path: &Path,
@@ -787,6 +790,21 @@ mod tests {
         );
         let restored: Checkpoint<()> = read_checkpoint(&path).unwrap();
         assert_eq!(restored.model, expected.model);
+        assert_eq!(restored.observables, expected.observables);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_with_many_observables_roundtrips() {
+        let directory = temp_dir("checkpoint-many-observables");
+        let path = directory.join("checkpoint.h5");
+        let mut expected = checkpoint();
+        let acc = expected.observables["energy/value"].clone();
+        for i in 0..300 {
+            expected.observables.insert(format!("g/{i}"), acc.clone());
+        }
+        write_checkpoint(&path, &expected).unwrap();
+        let restored: Checkpoint<()> = read_checkpoint(&path).unwrap();
         assert_eq!(restored.observables, expected.observables);
         fs::remove_dir_all(directory).unwrap();
     }

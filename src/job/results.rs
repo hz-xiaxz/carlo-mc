@@ -165,12 +165,14 @@ impl<P: Serialize + DeserializeOwned, E: ResultEstimate> JobResult<P, E> {
             return Err(schema(path, "unsupported result schema"));
         }
         let tasks_group = group(path, &file, "tasks")?;
-        let task_groups = tasks_group
+        let mut task_groups = tasks_group
             .groups()
             .map_err(|error| GenericJobError::Hdf5 {
                 path: path.into(),
                 reason: error.to_string(),
             })?;
+        // storage order is not name order under dense link storage
+        task_groups.sort_unstable();
         exact_group(
             path,
             tasks_group,
@@ -557,6 +559,28 @@ mod tests {
         assert_eq!(JobResult::read_json(&j).unwrap(), r);
         assert_eq!(JobResult::read_hdf5(&h).unwrap(), r);
         fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn many_tasks_roundtrip_through_hdf5() {
+        let directory = temp_dir("results-many-tasks");
+        let tasks = (0..40)
+            .map(|i| {
+                task_result(
+                    i,
+                    Task::new(format!("t{i}"), P(i as u8)).sweeps(4).binsize(2),
+                )
+            })
+            .collect();
+        let result = JobResult {
+            job_name: "j".into(),
+            rank: 0,
+            world_size: 1,
+            tasks,
+        };
+        let h5 = directory.join("r.h5");
+        result.write_hdf5(&h5).unwrap();
+        assert_eq!(JobResult::read_hdf5(&h5).unwrap(), result);
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn metadata_and_measurement_bins_roundtrip() {
