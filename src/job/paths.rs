@@ -24,6 +24,11 @@ pub fn measurement_path(root: &Path, task_index: usize, run_index: usize) -> Pat
     task_path(root, task_index).join(format!("run{:04}.meas.h5", run_index + 1))
 }
 
+/// Returns the HDF5 result path of a finished task for zero-based task and run indices.
+pub fn task_result_path(root: &Path, task_index: usize, run_index: usize) -> PathBuf {
+    task_path(root, task_index).join(format!("run{:04}.result.h5", run_index + 1))
+}
+
 /// Returns the canonical HDF5 result path.
 pub fn result_path(root: &Path) -> PathBuf {
     root.join("result")

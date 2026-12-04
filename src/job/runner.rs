@@ -1,8 +1,8 @@
 use super::{
     checkpoint::checkpoint_path,
     paths::{
-        atomic_write, ensure_safe_directory, ensure_safe_file_path, ensure_safe_read_file_path,
-        exclusive_write, task_path,
+        atomic_write, durable_remove_if_exists, ensure_safe_directory, ensure_safe_file_path,
+        ensure_safe_read_file_path, exclusive_write, task_path, task_result_path,
     },
     simulation::{run_task, TaskRuntime},
     validate_safe_component, Estimate, Job, JobAssignment, JobResult, MonteCarlo, Task, TaskResult,
@@ -196,6 +196,7 @@ impl Error for GenericJobError {
         }
     }
 }
+type ModelTaskResult<M> = TaskResult<<M as MonteCarlo>::Parameters, <M as MonteCarlo>::Estimate>;
 /// Task-to-rank assignment strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheduling {
@@ -255,6 +256,7 @@ pub struct Runner<M: MonteCarlo> {
     stale_claim_after: Duration,
     scheduling: Scheduling,
     duration_config: RunnerDurationConfig,
+    keep_checkpoints: bool,
     model: PhantomData<fn() -> M>,
 }
 impl<M: MonteCarlo> Default for Runner<M> {
@@ -269,6 +271,7 @@ impl<M: MonteCarlo> Runner<M> {
             stale_claim_after: Duration::from_secs(3600),
             scheduling: Scheduling::Static,
             duration_config: RunnerDurationConfig::default(),
+            keep_checkpoints: false,
             model: PhantomData,
         }
     }
@@ -317,6 +320,18 @@ impl<M: MonteCarlo> Runner<M> {
         self.duration_config.checkpoint_interval = Some(interval);
         self
     }
+    /// Keeps a finished task's checkpoint (dump) next to its result file.
+    ///
+    /// By default, once a task completes in a checkpoint directory its result (estimates,
+    /// raw bins, metadata) is written to `taskNNNN/run0001.result.h5` and the dump, which
+    /// only holds resume state, is deleted. A finished task cannot be extended (a changed
+    /// task no longer matches its checkpoint), so the dump has no further use; keep it only
+    /// for debugging.
+    #[must_use]
+    pub fn keep_checkpoints(mut self, keep: bool) -> Self {
+        self.keep_checkpoints = keep;
+        self
+    }
     /// Runs this rank's share of `job` and returns its [`RunResult`].
     ///
     /// With `resume` enabled (or always for dynamic scheduling), an existing checkpoint for
@@ -360,6 +375,30 @@ impl<M: MonteCarlo> Runner<M> {
                 },
             };
             let cp = o.checkpoint_dir.as_ref().map(|d| checkpoint_path(d, i));
+            let restore = o.resume || self.scheduling == Scheduling::Dynamic;
+            // A task that already has a result file is finished: use the result instead of
+            // resuming its dump (which normally no longer exists).
+            let finished = match (o.checkpoint_dir.as_deref(), restore) {
+                (Some(d), true) => self.finished_result(job, i, d),
+                _ => Ok(None),
+            };
+            let finished = match finished {
+                Ok(finished) => finished,
+                Err(error) => {
+                    if let Some(claim) = claim.as_ref() {
+                        self.release_claim(claim)?;
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(r) = finished {
+                if let Some(claim) = claim.as_ref() {
+                    self.finish_claim(job, o, claim, &r)?;
+                }
+                self.drop_finished_checkpoint(cp.as_deref())?;
+                out.push(r);
+                continue;
+            }
             let mut last_checkpoint = Instant::now();
             // Renewing a claim costs several filesystem round trips (read, temp write,
             // fsync, rename, read); on a shared parallel filesystem doing that every sweep
@@ -373,7 +412,7 @@ impl<M: MonteCarlo> Runner<M> {
                     task_index: i,
                     assignment: a,
                     checkpoint_path: cp.as_deref(),
-                    restore_checkpoint: o.resume || self.scheduling == Scheduling::Dynamic,
+                    restore_checkpoint: restore,
                     allow_different_rank: self.scheduling == Scheduling::Dynamic,
                     sweep_budget: budget,
                     deadline,
@@ -409,11 +448,25 @@ impl<M: MonteCarlo> Runner<M> {
             };
             budget = budget.saturating_sub(used);
             stopped |= !r.completed;
-            if let Some(p) = cp {
-                cps.push(p)
+            // Order matters for crash safety: result file, then done marker, then dump
+            // removal. A crash before the done marker leaves the result for the next claim
+            // to pick up; a crash before the removal leaves a dump that is dropped then.
+            if let (true, Some(d)) = (r.completed, o.checkpoint_dir.as_deref()) {
+                if let Err(error) = self.store_result(job, i, d, &r) {
+                    if let Some(claim) = claim.as_ref() {
+                        self.release_claim(claim)?;
+                    }
+                    return Err(error);
+                }
             }
             if let Some(claim) = claim.as_ref() {
                 self.finish_claim(job, o, claim, &r)?
+            }
+            if r.completed {
+                self.drop_finished_checkpoint(cp.as_deref())?;
+            }
+            if let Some(p) = cp.filter(|p| p.exists()) {
+                cps.push(p)
             }
             out.push(r);
             if stopped {
@@ -442,6 +495,64 @@ impl<M: MonteCarlo> Runner<M> {
             stopped_early: stopped,
         })
     }
+    /// Reads the result file of a finished task, if there is one, and checks that it
+    /// belongs to `job.tasks[i]`.
+    fn finished_result(
+        &self,
+        job: &Job<M>,
+        i: usize,
+        checkpoint_dir: &Path,
+    ) -> Result<Option<ModelTaskResult<M>>, GenericJobError> {
+        let path = task_result_path(checkpoint_dir, i, 0);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut result = JobResult::<M::Parameters, M::Estimate>::read_hdf5(&path)?;
+        let task = result.tasks.pop();
+        match task {
+            Some(r)
+                if result.tasks.is_empty()
+                    && result.job_name == job.name
+                    && r.task_index == i
+                    && r.task == job.tasks[i]
+                    && r.completed =>
+            {
+                Ok(Some(r))
+            }
+            _ => Err(GenericJobError::CheckpointMismatch {
+                path,
+                task: job.tasks[i].name.clone(),
+            }),
+        }
+    }
+
+    /// Atomically writes a finished task's result to its result file.
+    fn store_result(
+        &self,
+        job: &Job<M>,
+        i: usize,
+        checkpoint_dir: &Path,
+        r: &TaskResult<M::Parameters, M::Estimate>,
+    ) -> Result<(), GenericJobError> {
+        let path = task_result_path(checkpoint_dir, i, 0);
+        ensure_safe_directory(&task_path(checkpoint_dir, i))?;
+        JobResult {
+            job_name: job.name.clone(),
+            rank: 0,
+            world_size: 1,
+            tasks: vec![r.clone()],
+        }
+        .write_hdf5(&path)
+    }
+
+    /// Deletes a finished task's dump unless [`Runner::keep_checkpoints`] is set.
+    fn drop_finished_checkpoint(&self, dump: Option<&Path>) -> Result<(), GenericJobError> {
+        match dump {
+            Some(dump) if !self.keep_checkpoints => durable_remove_if_exists(dump).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     /// Counts the tasks of `job` that a dynamic run could claim right now: tasks with no
     /// done marker whose claim is absent or stale.
     pub fn claimable_tasks(
@@ -1021,6 +1132,7 @@ mod tests {
         );
         Runner::new()
             .checkpoint_every(Duration::from_secs(60))
+            .keep_checkpoints(true)
             .run(
                 &job,
                 &RunOptions {
@@ -1055,10 +1167,104 @@ mod tests {
             )
             .unwrap();
 
-        let restored_checkpoint: Checkpoint<P> = read_checkpoint(&checkpoint).unwrap();
-        assert_eq!(restored_checkpoint.measurement_sweeps, 4);
+        // the finished task's dump is replaced by its result file
+        assert!(!checkpoint.exists());
+        let stored = JobResult::<P>::read_hdf5(&task_result_path(&directory, 0, 0)).unwrap();
+        assert_eq!(stored.tasks, run.result.tasks);
+        assert!(run.checkpoint_paths.is_empty());
         assert_eq!(JobResult::read_json(&output).unwrap(), run.result);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn finished_tasks_are_collected_from_result_files_without_sweeping() {
+        let d = temp_dir("finished-result-collect");
+        let job = Job::<M>::new(
+            "j",
+            vec![
+                Task::new("a", P).thermalization(1).sweeps(4).binsize(2),
+                Task::new("b", P).sweeps(6).binsize(3),
+            ],
+        );
+        let options = RunOptions {
+            checkpoint_dir: Some(d.clone()),
+            ..RunOptions::default()
+        };
+        let first = Runner::new().run(&job, &options).unwrap();
+        for i in 0..2 {
+            assert!(task_result_path(&d, i, 0).exists());
+            assert!(!checkpoint_path(&d, i).exists());
+        }
+        // a one-sweep budget would stop any task that had to be rerun
+        let collected = Runner::new()
+            .run(
+                &job,
+                &RunOptions {
+                    checkpoint_dir: Some(d.clone()),
+                    resume: true,
+                    sweep_limit: Some(1),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!collected.stopped_early);
+        assert_eq!(collected.result, first.result);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn completed_dump_without_result_is_finalized_and_removed() {
+        let d = temp_dir("finished-dump-finalize");
+        let job = Job::<M>::new("j", vec![Task::new("t", P).sweeps(4).binsize(2)]);
+        let options = RunOptions {
+            checkpoint_dir: Some(d.clone()),
+            ..RunOptions::default()
+        };
+        let first = Runner::new()
+            .keep_checkpoints(true)
+            .run(&job, &options)
+            .unwrap();
+        assert!(checkpoint_path(&d, 0).exists());
+        // as left by an older version, or a crash before the result file was written
+        fs::remove_file(task_result_path(&d, 0, 0)).unwrap();
+        let resumed = Runner::new()
+            .run(
+                &job,
+                &RunOptions {
+                    checkpoint_dir: Some(d.clone()),
+                    resume: true,
+                    sweep_limit: Some(1),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resumed.result, first.result);
+        assert!(task_result_path(&d, 0, 0).exists());
+        assert!(!checkpoint_path(&d, 0).exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn result_file_of_another_task_is_rejected() {
+        let d = temp_dir("finished-result-mismatch");
+        let job = Job::<M>::new("j", vec![Task::new("t", P).sweeps(4).binsize(2)]);
+        let options = RunOptions {
+            checkpoint_dir: Some(d.clone()),
+            ..RunOptions::default()
+        };
+        Runner::new().run(&job, &options).unwrap();
+        let changed = Job::<M>::new("j", vec![Task::new("t", P).sweeps(8).binsize(2)]);
+        let error = Runner::new()
+            .run(
+                &changed,
+                &RunOptions {
+                    resume: true,
+                    ..options
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, GenericJobError::CheckpointMismatch { .. }));
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -1168,8 +1374,8 @@ mod tests {
         let first = runner.run(&j, &options).unwrap();
         assert_eq!(first.result.tasks.len(), 1);
         assert!(done_path(&d, 0, 0).exists());
-        assert!(checkpoint_path(&d, 0).exists());
-        assert_ne!(done_path(&d, 0, 0), checkpoint_path(&d, 0));
+        assert!(task_result_path(&d, 0, 0).exists());
+        assert!(!checkpoint_path(&d, 0).exists());
         assert_eq!(
             heartbeat_path(&claim_path(&d, 0, 0)),
             d.join("task0001/run0001.heartbeat")
@@ -1190,7 +1396,11 @@ mod tests {
             .stale_claim_after(Duration::ZERO)
             .run(&j, &options)
             .unwrap();
-        assert_eq!(reclaimed.result.tasks.len(), 1);
+        // done marker lost after the result was written (crash window): the reclaiming run
+        // takes the stored result without sweeping and restores the marker
+        assert_eq!(reclaimed.result.tasks, first.result.tasks);
+        assert!(done_path(&d, 0, 0).exists());
+        assert!(!claim_path(&d, 0, 0).exists());
         fs::remove_dir_all(d).unwrap();
     }
 

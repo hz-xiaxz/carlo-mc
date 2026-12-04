@@ -194,9 +194,21 @@ Run them with `cargo run --example <name>`:
 
 `carlo-mc` writes files under a user-supplied root:
 
-- `task0001/run0001.dump.h5` — a task checkpoint (via `dump_path`).
+- `task0001/run0001.dump.h5` — a running task's checkpoint (via `dump_path`): model state,
+  RNG position, progress and the bins so far. Needed only to resume.
+- `task0001/run0001.result.h5` — a finished task's result (via `task_result_path`):
+  estimates, raw bins and metadata, in the same HDF5 layout as a one-task `JobResult`.
+- `task0001/run0001.done` — dynamic-scheduling done marker.
 - `task0001/run0001.meas.h5` — measurement path (via `measurement_path`).
 - `result` — canonical HDF5 result path (via `result_path`).
+
+When a task finishes, the runner writes its result file, then the done marker, then deletes
+the dump, so a finished job keeps only small result files. Runs with `resume` (and dynamic
+runs) take a finished task from its result file without sweeping, which makes collecting a
+job cheap; a completed dump without a result file (an interrupted finish, or an older
+version) is turned into one on the next resume. A finished task cannot be extended (its
+checkpoint must match the task), so the dump has no further use; `Runner::keep_checkpoints(true)`
+keeps it anyway.
 
 Path components are validated against traversal, symlink escapes, and reserved names; writes
 are atomic and durable.
