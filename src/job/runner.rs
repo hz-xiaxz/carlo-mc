@@ -1,15 +1,21 @@
 use super::{
     checkpoint::checkpoint_path,
     paths::{
-        atomic_write, durable_remove_if_exists, ensure_safe_directory, ensure_safe_file_path,
-        ensure_safe_read_file_path, exclusive_write, task_path, task_result_path,
+        atomic_write, dump_path, durable_remove_if_exists, ensure_safe_directory,
+        ensure_safe_file_path, ensure_safe_read_file_path, exclusive_write, task_path,
+        task_result_path,
+    },
+    runs::{
+        all_finished, helper_slots, list_runs, merge_lock_path, progress_path, resumable, run_seed,
+        write_progress, RunInfo,
     },
     simulation::{run_task, TaskRuntime},
     validate_safe_component, Estimate, Job, JobAssignment, JobResult, MonteCarlo, Task, TaskResult,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt, fs,
     marker::PhantomData,
@@ -220,7 +226,7 @@ struct DoneMarker<P> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ClaimLease {
+pub(super) struct ClaimLease {
     schema_version: u32,
     token: String,
     pid: u32,
@@ -238,6 +244,7 @@ struct ClaimHeartbeat {
 #[derive(Debug)]
 struct OwnedClaim {
     task_index: usize,
+    run_index: usize,
     token: String,
     path: PathBuf,
 }
@@ -257,6 +264,7 @@ pub struct Runner<M: MonteCarlo> {
     scheduling: Scheduling,
     duration_config: RunnerDurationConfig,
     keep_checkpoints: bool,
+    max_runs: usize,
     model: PhantomData<fn() -> M>,
 }
 impl<M: MonteCarlo> Default for Runner<M> {
@@ -272,6 +280,7 @@ impl<M: MonteCarlo> Runner<M> {
             scheduling: Scheduling::Static,
             duration_config: RunnerDurationConfig::default(),
             keep_checkpoints: false,
+            max_runs: 1,
             model: PhantomData,
         }
     }
@@ -332,6 +341,21 @@ impl<M: MonteCarlo> Runner<M> {
         self.keep_checkpoints = keep;
         self
     }
+    /// Lets up to `n` independent runs (Markov chains) work on one task at once.
+    ///
+    /// Only used with dynamic scheduling. When no unclaimed task is left, a worker joins
+    /// an unfinished task with a new run instead of going idle; the measurement sweeps of
+    /// all runs together make up `task.sweeps`, and their bins are merged into the task
+    /// result. The default, 1, keeps one run per task. See the `runs` module docs for the
+    /// file protocol and when a helper run is started.
+    #[must_use]
+    pub fn max_runs_per_task(mut self, n: usize) -> Self {
+        self.max_runs = n.max(1);
+        self
+    }
+    fn multi_run(&self) -> bool {
+        self.scheduling == Scheduling::Dynamic && self.max_runs > 1
+    }
     /// Runs this rank's share of `job` and returns its [`RunResult`].
     ///
     /// With `resume` enabled (or always for dynamic scheduling), an existing checkpoint for
@@ -369,12 +393,25 @@ impl<M: MonteCarlo> Runner<M> {
                     Some(i) => (i, None),
                     None => break,
                 },
-                Scheduling::Dynamic => match self.claim_one(job, o, a)? {
-                    Some(claim) => (claim.task_index, Some(claim)),
-                    None => break,
-                },
+                Scheduling::Dynamic => {
+                    let mut merged = vec![];
+                    let claimed = self.claim_one(job, o, a, &mut merged)?;
+                    out.extend(merged);
+                    match claimed {
+                        Some(claim) => (claim.task_index, Some(claim)),
+                        None => break,
+                    }
+                }
             };
-            let cp = o.checkpoint_dir.as_ref().map(|d| checkpoint_path(d, i));
+            let run_index = claim.as_ref().map_or(0, |claim| claim.run_index);
+            let multi = self.multi_run();
+            let cp = o.checkpoint_dir.as_ref().map(|d| {
+                if run_index == 0 {
+                    checkpoint_path(d, i)
+                } else {
+                    dump_path(d, i, run_index)
+                }
+            });
             let restore = o.resume || self.scheduling == Scheduling::Dynamic;
             // A task that already has a result file is finished: use the result instead of
             // resuming its dump (which normally no longer exists).
@@ -405,6 +442,20 @@ impl<M: MonteCarlo> Runner<M> {
             // starves the ranks, so renew only a small fraction of the staleness window.
             let renew_every = self.stale_claim_after / 20;
             let mut last_renew: Option<Instant> = None;
+            let task = &job.tasks[i];
+            let target = Cell::new(task.sweeps);
+            if multi {
+                let d = o.checkpoint_dir.as_deref().unwrap();
+                match self.others_measured(d, i, run_index) {
+                    Ok(others) => target.set(task.sweeps.saturating_sub(others)),
+                    Err(error) => {
+                        if let Some(claim) = claim.as_ref() {
+                            self.release_claim(claim)?;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             let run = run_task::<M, _>(
                 &job.tasks[i],
                 TaskRuntime {
@@ -417,6 +468,8 @@ impl<M: MonteCarlo> Runner<M> {
                     sweep_budget: budget,
                     deadline,
                     stop: o.stop.as_ref(),
+                    seed: run_seed(task.seed, run_index),
+                    target: multi.then_some(&target),
                 },
                 |state, model, used, final_checkpoint| {
                     if let Some(claim) = claim.as_ref() {
@@ -424,6 +477,20 @@ impl<M: MonteCarlo> Runner<M> {
                         if due || final_checkpoint {
                             self.renew_claim(claim)?;
                             last_renew = Some(Instant::now());
+                            if multi {
+                                let d = o.checkpoint_dir.as_deref().unwrap();
+                                write_progress(
+                                    &progress_path(d, i, run_index),
+                                    state.thermalization_sweeps,
+                                    state.measurement_sweeps,
+                                    false,
+                                )?;
+                                let others = self.others_measured(d, i, run_index)?;
+                                let left = task.sweeps.saturating_sub(others);
+                                // stop at once if another run already finished the task
+                                let left = if done_path(d, i, 0).exists() { 0 } else { left };
+                                target.set(left);
+                            }
                         }
                     }
                     let duration_due = checkpoint_interval_time
@@ -437,7 +504,7 @@ impl<M: MonteCarlo> Runner<M> {
                     Ok(())
                 },
             );
-            let (r, used) = match run {
+            let (r, used, run_finished) = match run {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(claim) = claim.as_ref() {
@@ -447,6 +514,26 @@ impl<M: MonteCarlo> Runner<M> {
                 }
             };
             budget = budget.saturating_sub(used);
+            if multi && !r.completed {
+                // a run that did not measure the whole task: keep its bins in its
+                // checkpoint, report progress, and merge once every run has finished
+                let d = o.checkpoint_dir.as_deref().unwrap();
+                let claim = claim.as_ref().unwrap();
+                let outcome = self.end_partial_run(job, d, claim, run_finished);
+                self.release_claim(claim)?;
+                if let Some(merged) = outcome? {
+                    out.push(merged);
+                }
+                if let Some(p) = cp.filter(|p| p.exists()) {
+                    cps.push(p)
+                }
+                out.push(r);
+                if !run_finished {
+                    stopped = true;
+                    break;
+                }
+                continue;
+            }
             stopped |= !r.completed;
             // Order matters for crash safety: result file, then done marker, then dump
             // removal. A crash before the done marker leaves the result for the next claim
@@ -464,6 +551,16 @@ impl<M: MonteCarlo> Runner<M> {
             }
             if r.completed {
                 self.drop_finished_checkpoint(cp.as_deref())?;
+                if let (true, Some(d)) = (multi, o.checkpoint_dir.as_deref()) {
+                    self.remove_run_files(d, i, run_index, false)?;
+                    // released helper runs are no longer needed; live ones see the done
+                    // marker and clean up after themselves
+                    for run in list_runs(d, i, self.stale_claim_after)? {
+                        if !run.live {
+                            self.remove_run_files(d, i, run.index, true)?;
+                        }
+                    }
+                }
             }
             if let Some(p) = cp.filter(|p| p.exists()) {
                 cps.push(p)
@@ -553,8 +650,22 @@ impl<M: MonteCarlo> Runner<M> {
         }
     }
 
+    /// Counts the tasks of `job` that carry a done marker in `checkpoint_dir`.
+    pub fn completed_tasks(
+        &self,
+        job: &Job<M>,
+        checkpoint_dir: &Path,
+    ) -> Result<usize, GenericJobError> {
+        ensure_safe_directory(checkpoint_dir)?;
+        Ok((0..job.tasks.len())
+            .filter(|&i| done_path(checkpoint_dir, i, 0).exists())
+            .count())
+    }
+
     /// Counts the tasks of `job` that a dynamic run could claim right now: tasks with no
-    /// done marker whose claim is absent or stale.
+    /// done marker whose claim is absent or stale. With several runs per task it counts
+    /// claimable units instead: unclaimed tasks, released runs, helper runs worth
+    /// starting, and finished tasks waiting for their runs to be merged.
     pub fn claimable_tasks(
         &self,
         job: &Job<M>,
@@ -562,8 +673,17 @@ impl<M: MonteCarlo> Runner<M> {
     ) -> Result<usize, GenericJobError> {
         ensure_safe_directory(checkpoint_dir)?;
         let mut n = 0;
-        for i in 0..job.tasks.len() {
+        for (i, task) in job.tasks.iter().enumerate() {
             if done_path(checkpoint_dir, i, 0).exists() {
+                continue;
+            }
+            if self.multi_run() {
+                let runs = list_runs(checkpoint_dir, i, self.stale_claim_after)?;
+                n += if runs.is_empty() || all_finished(&runs) {
+                    1
+                } else {
+                    resumable(&runs).count() + helper_slots(task, &runs, self.max_runs)
+                };
                 continue;
             }
             let path = claim_path(checkpoint_dir, i, 0);
@@ -577,72 +697,316 @@ impl<M: MonteCarlo> Runner<M> {
         Ok(n)
     }
 
+    /// Validates and reports the done marker of task `i`.
+    fn read_done(&self, job: &Job<M>, d: &Path, i: usize) -> Result<bool, GenericJobError> {
+        let done = done_path(d, i, 0);
+        let Some(payload) = read_optional_safe(&done, "read done marker")? else {
+            return Ok(false);
+        };
+        let marker: DoneMarker<M::Parameters> =
+            serde_json::from_slice(&payload).map_err(|_| GenericJobError::Schema {
+                path: done.clone(),
+                reason: "invalid done marker",
+            })?;
+        if marker.schema_version != DONE_SCHEMA_VERSION
+            || marker.job_name != job.name
+            || marker.task_index != i
+            || marker.task != job.tasks[i]
+        {
+            return Err(GenericJobError::Schema {
+                path: done,
+                reason: "done marker does not match job or task",
+            });
+        }
+        Ok(true)
+    }
+
+    /// Claims the next unit of work: an unclaimed task, then (with several runs per task)
+    /// a released run, then a new helper run on the task with the most work left.
+    /// Finished tasks whose runs all ended are merged on the way into `merged`.
     fn claim_one(
         &self,
         job: &Job<M>,
         o: &RunOptions,
         assignment: JobAssignment,
+        merged: &mut Vec<ModelTaskResult<M>>,
     ) -> Result<Option<OwnedClaim>, GenericJobError> {
         let d = o.checkpoint_dir.as_ref().ok_or(GenericJobError::Merge(
             "dynamic scheduling requires checkpoint_dir",
         ))?;
         ensure_safe_directory(d)?;
+        let multi = self.multi_run();
+        let mut helpable = vec![];
         for i in dynamic_task_order(job.tasks.len(), assignment) {
-            let task = &job.tasks[i];
-            let done = done_path(d, i, 0);
-            if let Some(payload) = read_optional_safe(&done, "read done marker")? {
-                let marker: DoneMarker<M::Parameters> =
-                    serde_json::from_slice(&payload).map_err(|_| GenericJobError::Schema {
-                        path: done.clone(),
-                        reason: "invalid done marker",
-                    })?;
-                if marker.schema_version != DONE_SCHEMA_VERSION
-                    || marker.job_name != job.name
-                    || marker.task_index != i
-                    || marker.task != *task
-                {
-                    return Err(GenericJobError::Schema {
-                        path: done,
-                        reason: "done marker does not match job or task",
-                    });
+            if self.read_done(job, d, i)? {
+                continue;
+            }
+            if !multi {
+                if let Some(claim) = self.try_claim_run(d, i, 0)? {
+                    return Ok(Some(claim));
                 }
                 continue;
             }
-
-            let path = claim_path(d, i, 0);
-            if let Some(observed) = read_claim(&path)? {
-                if !claim_is_stale(&path, &observed, self.stale_claim_after)? {
-                    continue;
+            let runs = list_runs(d, i, self.stale_claim_after)?;
+            if all_finished(&runs) {
+                if let Some(r) = self.try_merge(job, d, i)? {
+                    merged.push(r);
                 }
-                if !quarantine_claim_if_stale(&path, &observed, self.stale_claim_after)? {
-                    continue;
+                continue;
+            }
+            let candidates: Vec<usize> = if runs.is_empty() {
+                vec![0]
+            } else {
+                resumable(&runs).collect()
+            };
+            for run_index in candidates {
+                if let Some(claim) = self.try_claim_run(d, i, run_index)? {
+                    return Ok(Some(claim));
                 }
             }
-            let token = format!(
-                "{}-{}-{}",
-                std::process::id(),
-                unix_nanos(),
-                CLAIM_ID.fetch_add(1, Ordering::Relaxed)
-            );
-            let lease = ClaimLease {
-                schema_version: CLAIM_SCHEMA_VERSION,
-                token: token.clone(),
-                pid: std::process::id(),
-                renewed_unix_nanos: unix_nanos(),
-            };
-            let payload =
-                serde_json::to_vec(&lease).map_err(|e| GenericJobError::json(Some(&path), e))?;
-            if exclusive_write(&path, &payload)? {
-                let claim = OwnedClaim {
-                    task_index: i,
-                    token,
-                    path,
-                };
-                self.renew_claim(&claim)?;
+            if helper_slots(&job.tasks[i], &runs, self.max_runs) > 0 {
+                let measured: usize = runs.iter().map(RunInfo::measured).sum();
+                let next = runs.iter().map(|run| run.index + 1).max().unwrap_or(0);
+                helpable.push((job.tasks[i].sweeps.saturating_sub(measured), i, next));
+            }
+        }
+        helpable.sort_by_key(|&(left, ..)| std::cmp::Reverse(left));
+        for (_, i, next) in helpable {
+            if let Some(claim) = self.try_claim_run(d, i, next)? {
                 return Ok(Some(claim));
             }
         }
         Ok(None)
+    }
+
+    /// Claims run `run_index` of task `i` if its claim is absent or stale.
+    fn try_claim_run(
+        &self,
+        d: &Path,
+        i: usize,
+        run_index: usize,
+    ) -> Result<Option<OwnedClaim>, GenericJobError> {
+        let path = claim_path(d, i, run_index);
+        if let Some(observed) = read_claim(&path)? {
+            if !claim_is_stale(&path, &observed, self.stale_claim_after)? {
+                return Ok(None);
+            }
+            if !quarantine_claim_if_stale(&path, &observed, self.stale_claim_after)? {
+                return Ok(None);
+            }
+        }
+        let token = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            unix_nanos(),
+            CLAIM_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let lease = ClaimLease {
+            schema_version: CLAIM_SCHEMA_VERSION,
+            token: token.clone(),
+            pid: std::process::id(),
+            renewed_unix_nanos: unix_nanos(),
+        };
+        let payload =
+            serde_json::to_vec(&lease).map_err(|e| GenericJobError::json(Some(&path), e))?;
+        if exclusive_write(&path, &payload)? {
+            let claim = OwnedClaim {
+                task_index: i,
+                run_index,
+                token,
+                path,
+            };
+            self.renew_claim(&claim)?;
+            return Ok(Some(claim));
+        }
+        Ok(None)
+    }
+
+    /// Measurement sweeps reported by the other runs of task `i`.
+    fn others_measured(
+        &self,
+        d: &Path,
+        i: usize,
+        run_index: usize,
+    ) -> Result<usize, GenericJobError> {
+        Ok(list_runs(d, i, self.stale_claim_after)?
+            .iter()
+            .filter(|run| run.index != run_index)
+            .map(RunInfo::measured)
+            .sum())
+    }
+
+    /// Bookkeeping after a run that did not measure the whole task by itself. Returns the
+    /// task result if this run's end let it merge the task.
+    fn end_partial_run(
+        &self,
+        job: &Job<M>,
+        d: &Path,
+        claim: &OwnedClaim,
+        run_finished: bool,
+    ) -> Result<Option<ModelTaskResult<M>>, GenericJobError> {
+        let (i, run_index) = (claim.task_index, claim.run_index);
+        if self.read_done(job, d, i)? {
+            // another run finished the task while this one ran: its sweeps are not needed
+            self.remove_run_files(d, i, run_index, true)?;
+            return Ok(None);
+        }
+        let dump = dump_path(d, i, run_index);
+        let (thermalization, measurement) = if dump.exists() {
+            let state = M::read_checkpoint(&dump)?;
+            (state.thermalization_sweeps, state.measurement_sweeps)
+        } else {
+            (0, 0)
+        };
+        write_progress(
+            &progress_path(d, i, run_index),
+            thermalization,
+            measurement,
+            run_finished,
+        )?;
+        if run_finished {
+            self.release_claim(claim)?;
+            return self.try_merge(job, d, i);
+        }
+        Ok(None)
+    }
+
+    /// Removes the per-run files of one run (its dump only if `dump` is set and
+    /// checkpoints are not kept).
+    fn remove_run_files(
+        &self,
+        d: &Path,
+        i: usize,
+        run_index: usize,
+        dump: bool,
+    ) -> Result<(), GenericJobError> {
+        if dump && !self.keep_checkpoints {
+            durable_remove_if_exists(&dump_path(d, i, run_index))?;
+        }
+        durable_remove_if_exists(&progress_path(d, i, run_index))?;
+        Ok(())
+    }
+
+    /// Merges the runs of task `i` into its result once every run has finished and their
+    /// measurement sweeps add up to `task.sweeps`. A lock file makes one caller do it; a
+    /// lock older than the claim staleness window is taken over.
+    fn try_merge(
+        &self,
+        job: &Job<M>,
+        d: &Path,
+        i: usize,
+    ) -> Result<Option<ModelTaskResult<M>>, GenericJobError> {
+        let lock = merge_lock_path(d, i);
+        let stamp = unix_nanos().to_string();
+        if !exclusive_write(&lock, stamp.as_bytes())? {
+            let age = fs::read_to_string(&lock)
+                .ok()
+                .and_then(|text| text.trim().parse::<u128>().ok())
+                .map_or(Duration::ZERO, timestamp_age);
+            if age <= self.stale_claim_after {
+                return Ok(None);
+            }
+            durable_remove_if_exists(&lock)?;
+            if !exclusive_write(&lock, stamp.as_bytes())? {
+                return Ok(None);
+            }
+        }
+        let merged = self.merge_runs(job, d, i);
+        durable_remove_if_exists(&lock)?;
+        merged
+    }
+
+    fn merge_runs(
+        &self,
+        job: &Job<M>,
+        d: &Path,
+        i: usize,
+    ) -> Result<Option<ModelTaskResult<M>>, GenericJobError> {
+        if self.read_done(job, d, i)? {
+            return Ok(None);
+        }
+        let runs = list_runs(d, i, self.stale_claim_after)?;
+        if !all_finished(&runs) {
+            return Ok(None);
+        }
+        let task = &job.tasks[i];
+        let mut bins: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let mut lengths: BTreeMap<String, usize> = BTreeMap::new();
+        let mut measured = 0;
+        let mut first = None;
+        for run in &runs {
+            let path = dump_path(d, i, run.index);
+            let state = M::read_checkpoint(&path)?;
+            if state.task != *task || state.task_index != i || state.job_name != job.name {
+                return Err(GenericJobError::CheckpointMismatch {
+                    path,
+                    task: task.name.clone(),
+                });
+            }
+            measured += state.measurement_sweeps;
+            for (name, accumulator) in &state.observables {
+                if *lengths.entry(name.clone()).or_insert(accumulator.binsize)
+                    != accumulator.binsize
+                {
+                    return Err(GenericJobError::CheckpointMismatch {
+                        path,
+                        task: task.name.clone(),
+                    });
+                }
+                bins.entry(name.clone())
+                    .or_default()
+                    .extend_from_slice(&accumulator.internal_bins);
+            }
+            first.get_or_insert(state.model);
+        }
+        if measured < task.sweeps {
+            return Ok(None);
+        }
+        for (name, values) in &bins {
+            if values.is_empty() {
+                return Err(GenericJobError::InsufficientSamples {
+                    task: task.name.clone(),
+                    observable: name.clone(),
+                });
+            }
+        }
+        let model = first.expect("all_finished implies at least one run");
+        let observables = model.finalize_estimates(&task.parameters, &bins, &lengths)?;
+        let mut metadata = model.task_metadata();
+        // the runs together measure a little more than the target (each checks the
+        // others' progress only when it renews its claim); the result records the target,
+        // as for a single run, and the actual total in the metadata
+        metadata.insert("carlo_runs".into(), runs.len() as f64);
+        metadata.insert("carlo_measured_sweeps".into(), measured as f64);
+        let r = TaskResult {
+            task_index: i,
+            task: task.clone(),
+            observables,
+            thermalization_sweeps: task.thermalization,
+            measurement_sweeps: task.sweeps,
+            completed: true,
+            metadata,
+            measurement_bins: bins,
+        };
+        self.store_result(job, i, d, &r)?;
+        self.write_done_marker(job, d, i)?;
+        for run in &runs {
+            self.remove_run_files(d, i, run.index, true)?;
+        }
+        Ok(Some(r))
+    }
+
+    fn write_done_marker(&self, job: &Job<M>, d: &Path, i: usize) -> Result<(), GenericJobError> {
+        let marker = DoneMarker {
+            schema_version: DONE_SCHEMA_VERSION,
+            job_name: job.name.clone(),
+            task_index: i,
+            task: job.tasks[i].clone(),
+        };
+        let done = done_path(d, i, 0);
+        serde_json::to_vec(&marker)
+            .map_err(|e| GenericJobError::json(Some(&done), e))
+            .and_then(|payload| atomic_write(&done, &payload))
     }
 
     fn release_claim(&self, claim: &OwnedClaim) -> Result<(), GenericJobError> {
@@ -724,7 +1088,7 @@ fn read_optional_safe(
     }
 }
 
-fn read_claim(path: &Path) -> Result<Option<ClaimLease>, GenericJobError> {
+pub(super) fn read_claim(path: &Path) -> Result<Option<ClaimLease>, GenericJobError> {
     let Some(payload) = read_optional_safe(path, "read dynamic claim")? else {
         return Ok(None);
     };
@@ -742,7 +1106,12 @@ fn read_claim(path: &Path) -> Result<Option<ClaimLease>, GenericJobError> {
     Ok(Some(claim))
 }
 
-fn run_state_path(root: &Path, task_index: usize, run_index: usize, state: &str) -> PathBuf {
+pub(super) fn run_state_path(
+    root: &Path,
+    task_index: usize,
+    run_index: usize,
+    state: &str,
+) -> PathBuf {
     task_path(root, task_index).join(format!("run{:04}.{state}", run_index + 1))
 }
 
@@ -781,7 +1150,7 @@ fn timestamp_age(timestamp: u128) -> Duration {
     Duration::from_nanos(elapsed.min(u64::MAX as u128) as u64)
 }
 
-fn claim_is_stale(
+pub(super) fn claim_is_stale(
     path: &Path,
     claim: &ClaimLease,
     stale_after: Duration,
@@ -1672,6 +2041,7 @@ mod tests {
         atomic_write(&path, &serde_json::to_vec(&lease).unwrap()).unwrap();
         let owned = OwnedClaim {
             task_index: 0,
+            run_index: 0,
             token: lease.token.clone(),
             path: path.clone(),
         };
@@ -1708,6 +2078,186 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!claim_path(&d, 0, 0).exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Model that takes about a millisecond per sweep and always measures 1, so runs
+    /// overlap in time and every merged estimate is exactly 1.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct SlowP;
+    #[derive(Serialize, Deserialize)]
+    struct Slow;
+    impl MonteCarlo for Slow {
+        type Parameters = SlowP;
+        type Error = Infallible;
+        type Estimate = crate::Estimate;
+        fn new(_: &SlowP) -> Result<Self, Infallible> {
+            Ok(Slow)
+        }
+        fn init(&mut self, _: &mut Context) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn sweep(&mut self, _: &mut Context) -> Result<(), Infallible> {
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(())
+        }
+        fn measure(&mut self, c: &mut Context) -> Result<(), Infallible> {
+            c.measure("one", 1.0).unwrap();
+            Ok(())
+        }
+    }
+
+    fn run_files(d: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(task_path(d, 0))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn multi_run_with_one_worker_matches_a_single_run() {
+        let job = Job::<M>::new(
+            "j",
+            vec![Task::new("t", P)
+                .sweeps(50)
+                .thermalization(10)
+                .binsize(5)
+                .seed(7)],
+        );
+        let results: Vec<_> = [1, 4]
+            .into_iter()
+            .map(|max_runs| {
+                let d = temp_dir(&format!("multi-run-single-{max_runs}"));
+                let result = Runner::new()
+                    .dynamic()
+                    .max_runs_per_task(max_runs)
+                    .run(
+                        &job,
+                        &RunOptions {
+                            checkpoint_dir: Some(d.clone()),
+                            ..RunOptions::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    run_files(&d),
+                    vec!["run0001.done".to_string(), "run0001.result.h5".to_string()]
+                );
+                fs::remove_dir_all(d).unwrap();
+                result.result.tasks.into_iter().next().unwrap()
+            })
+            .collect();
+        assert!(results[0].completed && results[1].completed);
+        assert_eq!(results[0].measurement_bins, results[1].measurement_bins);
+        assert_eq!(results[0].observables, results[1].observables);
+        assert_eq!(results[0].metadata, results[1].metadata);
+    }
+
+    #[test]
+    fn a_second_worker_joins_a_running_task_and_the_runs_merge() {
+        let d = temp_dir("multi-run-join");
+        let job = Job::<Slow>::new(
+            "j",
+            vec![Task::new("t", SlowP)
+                .sweeps(600)
+                .thermalization(20)
+                .binsize(10)
+                .seed(3)],
+        );
+        let runner = Runner::<Slow>::new()
+            .dynamic()
+            .stale_claim_after(Duration::from_millis(400))
+            .max_runs_per_task(4);
+        let o = RunOptions {
+            checkpoint_dir: Some(d.clone()),
+            ..RunOptions::default()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| runner.run(&job, &o).unwrap());
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(runner.claimable_tasks(&job, &d).unwrap() > 0);
+            let b = scope.spawn(|| runner.run(&job, &o).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let merged: Vec<_> = a
+            .result
+            .tasks
+            .iter()
+            .chain(&b.result.tasks)
+            .filter(|t| t.completed)
+            .collect();
+        assert_eq!(merged.len(), 1, "exactly one worker merges the task");
+        let r = merged[0];
+        assert_eq!(r.metadata["carlo_runs"], 2.0);
+        assert_eq!(r.measurement_sweeps, 600);
+        let measured = r.metadata["carlo_measured_sweeps"];
+        assert!((600.0..680.0).contains(&measured), "{measured}");
+        assert!(r.measurement_bins["one"].len() >= 58);
+        assert_eq!(r.observables["one"].mean, 1.0);
+        assert_eq!(
+            run_files(&d),
+            vec!["run0001.done".to_string(), "run0001.result.h5".to_string()]
+        );
+        assert_eq!(runner.completed_tasks(&job, &d).unwrap(), 1);
+        assert_eq!(runner.claimable_tasks(&job, &d).unwrap(), 0);
+        let stored = runner.finished_result(&job, 0, &d).unwrap().unwrap();
+        assert_eq!(stored.measurement_bins, r.measurement_bins);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_helper_is_resumed_before_the_task_merges() {
+        let d = temp_dir("multi-run-resume");
+        let job = Job::<Slow>::new(
+            "j",
+            vec![Task::new("t", SlowP)
+                .sweeps(300)
+                .thermalization(10)
+                .binsize(10)
+                .seed(5)],
+        );
+        let runner = Runner::<Slow>::new()
+            .dynamic()
+            .stale_claim_after(Duration::from_millis(400))
+            .max_runs_per_task(4);
+        let o = RunOptions {
+            checkpoint_dir: Some(d.clone()),
+            ..RunOptions::default()
+        };
+        let stop = StopFlag::new();
+        let helper = RunOptions {
+            stop: Some(stop.clone()),
+            ..o.clone()
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| runner.run(&job, &o).unwrap());
+            std::thread::sleep(Duration::from_millis(80));
+            let b = scope.spawn(|| runner.run(&job, &helper).unwrap());
+            std::thread::sleep(Duration::from_millis(60));
+            stop.stop();
+            assert!(b.join().unwrap().stopped_early);
+            a.join().unwrap();
+        });
+        // the stopped helper kept its bins; whoever comes next resumes and merges it
+        if runner.completed_tasks(&job, &d).unwrap() == 0 {
+            assert!(runner.claimable_tasks(&job, &d).unwrap() > 0);
+            let rest = runner.run(&job, &o).unwrap();
+            assert!(rest.result.tasks.iter().any(|t| t.completed));
+        }
+        let r = runner.finished_result(&job, 0, &d).unwrap().unwrap();
+        assert_eq!(r.measurement_sweeps, 300);
+        // under load the helper may be stopped before it measures; the first run then
+        // finishes the task alone (no multi-run metadata) and drops the helper's files
+        if let Some(measured) = r.metadata.get("carlo_measured_sweeps") {
+            assert!(*measured >= 300.0);
+        }
+        assert_eq!(r.observables["one"].mean, 1.0);
+        assert_eq!(
+            run_files(&d),
+            vec!["run0001.done".to_string(), "run0001.result.h5".to_string()]
+        );
         fs::remove_dir_all(d).unwrap();
     }
 }

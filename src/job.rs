@@ -6,6 +6,7 @@ mod paths;
 mod pool;
 mod results;
 mod runner;
+mod runs;
 mod simulation;
 
 use serde::{Deserialize, Serialize};

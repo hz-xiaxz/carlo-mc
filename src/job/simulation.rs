@@ -4,7 +4,7 @@ use super::{
 };
 use rand::{SeedableRng, TryRng};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, convert::Infallible, path::Path, time::Instant};
+use std::{cell::Cell, collections::BTreeMap, convert::Infallible, path::Path, time::Instant};
 const GAMMA: u64 = 0x9E3779B97F4A7C15;
 /// A deterministic, seekable RNG used for reproducible runs.
 ///
@@ -222,13 +222,26 @@ pub(crate) struct TaskRuntime<'a> {
     pub sweep_budget: usize,
     pub deadline: Option<Instant>,
     pub stop: Option<&'a super::StopFlag>,
+    /// RNG seed of this run (the task seed for the first run).
+    pub seed: u64,
+    /// Multi-run mode: this run's measurement target, which the caller lowers while the
+    /// run proceeds as other runs of the task report progress. `None` means a single run
+    /// that measures all of `task.sweeps`.
+    pub target: Option<&'a Cell<usize>>,
 }
 
-/// Return type of [`run_task`]: the task's result and the number of sweeps it used.
+/// Return type of [`run_task`]: the task's result, the number of sweeps it used, and
+/// whether this run reached its measurement target.
+///
+/// `TaskResult::completed` (with estimates) means this run alone measured all of
+/// `task.sweeps`. In multi-run mode a run can also finish with fewer measurement sweeps
+/// because other runs of the task supplied the rest; it then returns `completed: false`,
+/// no estimates, and `true` as the third value, and its bins stay in its checkpoint.
 type RunTaskResult<M> = Result<
     (
         TaskResult<<M as MonteCarlo>::Parameters, <M as MonteCarlo>::Estimate>,
         usize,
+        bool,
     ),
     GenericJobError,
 >;
@@ -265,7 +278,7 @@ where
             (
                 restored.model,
                 Context::restored(
-                    task.seed,
+                    runtime.seed,
                     restored.rng_position,
                     task.binsize,
                     restored.observables,
@@ -279,7 +292,7 @@ where
                 task: task.name.clone(),
                 source: Box::new(error),
             })?;
-            let mut context = Context::fresh(task.seed, task.binsize);
+            let mut context = Context::fresh(runtime.seed, task.binsize);
             model
                 .init(&mut context)
                 .map_err(|error| GenericJobError::Model {
@@ -289,8 +302,15 @@ where
             (model, context, 0, 0)
         };
 
+    let target = || {
+        runtime
+            .target
+            .map_or(task.sweeps, Cell::get)
+            .min(task.sweeps)
+    };
     let mut used = 0;
     while thermalization_sweeps < task.thermalization
+        && (runtime.target.is_none() || measurement_sweeps < target())
         && used < runtime.sweep_budget
         && runtime
             .deadline
@@ -315,7 +335,7 @@ where
         maintain(&state, &model, used, false)?;
     }
     context.thermalized = thermalization_sweeps >= task.thermalization;
-    while measurement_sweeps < task.sweeps
+    while measurement_sweeps < target()
         && used < runtime.sweep_budget
         && runtime
             .deadline
@@ -356,6 +376,7 @@ where
     maintain(&state, &model, used, true)?;
     let completed =
         thermalization_sweeps == task.thermalization && measurement_sweeps == task.sweeps;
+    let run_finished = completed || (runtime.target.is_some() && measurement_sweeps >= target());
     let (observables, measurement_bins) = if completed {
         for (name, accumulator) in &context.observables {
             if accumulator.internal_bins.is_empty() {
@@ -392,6 +413,7 @@ where
             measurement_bins,
         },
         used,
+        run_finished,
     ))
 }
 

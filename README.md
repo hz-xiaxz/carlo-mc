@@ -138,6 +138,29 @@ let result = Pool::new(&runner, PoolOptions { margin: 4, ..PoolOptions::default(
 
 A `StopFlag` can also be passed to any single run through `RunOptions::stop`.
 
+### Several runs per task (no idle tail)
+
+With one Markov chain per task, the end of a job leaves cores idle while the largest tasks
+finish. `Runner::max_runs_per_task(n)` (dynamic scheduling) lets a worker that finds no
+unclaimed task start another run of an unfinished one instead: run `k` has its own seed,
+thermalizes, and measures; every run reports its progress in `runNNNN.progress` when it
+renews its claim and stops once all runs together have measured `task.sweeps`. The last
+run to finish concatenates the bins of all run checkpoints into the usual
+`run0001.result.h5` and `run0001.done`, and deletes the per-run files. A helper is started
+only while the remaining work still gives each run at least
+`max(thermalization / 2, binsize)` measurement sweeps after it thermalizes.
+
+```rust
+let runner = Runner::<MyModel>::new().dynamic().max_runs_per_task(16);
+```
+
+A run that measures the whole task alone finishes it exactly as with one run per task, so
+the default `1` and a single worker give identical results. A merged result records
+`measurement_sweeps = task.sweeps` and keeps the actual total (slightly larger, since runs
+check each other's progress only at claim renewal) and the number of runs in its metadata
+(`carlo_measured_sweeps`, `carlo_runs`). Results with several runs depend on timing, so
+they are not bit-reproducible.
+
 ## Checkpointing & resume
 
 ```rust
@@ -199,6 +222,8 @@ Run them with `cargo run --example <name>`:
 - `task0001/run0001.result.h5` — a finished task's result (via `task_result_path`):
   estimates, raw bins and metadata, in the same HDF5 layout as a one-task `JobResult`.
 - `task0001/run0001.done` — dynamic-scheduling done marker.
+- `task0001/runNNNN.dump.h5`, `runNNNN.progress`, `merge.lock` — extra runs of a task
+  and their merge (with `max_runs_per_task > 1`); removed once the task is merged.
 - `task0001/run0001.meas.h5` — measurement path (via `measurement_path`).
 - `result` — canonical HDF5 result path (via `result_path`).
 

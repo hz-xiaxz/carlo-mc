@@ -224,9 +224,9 @@ where
                     over = 0;
                 }
                 if opts.verbose {
+                    let completed = self.runner.completed_tasks(job, &dir).unwrap_or(done.len());
                     eprintln!(
-                        "[pool] others={others:.1} workers={active} stopping={stopping} target={target} claimable={claimable} completed={} {action}",
-                        done.len()
+                        "[pool] others={others:.1} workers={active} stopping={stopping} target={target} claimable={claimable} completed={completed} {action}"
                     );
                 }
                 let elapsed = started.elapsed();
@@ -382,6 +382,64 @@ mod tests {
             .unwrap()
             .result;
         assert_eq!(result.tasks, serial.tasks);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Slow;
+    impl MonteCarlo for Slow {
+        type Parameters = P;
+        type Error = Infallible;
+        type Estimate = crate::Estimate;
+        fn new(_: &P) -> Result<Self, Infallible> {
+            Ok(Slow)
+        }
+        fn init(&mut self, _: &mut Context) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn sweep(&mut self, _: &mut Context) -> Result<(), Infallible> {
+            thread::sleep(Duration::from_millis(1));
+            Ok(())
+        }
+        fn measure(&mut self, c: &mut Context) -> Result<(), Infallible> {
+            c.measure("one", 1.0).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn idle_workers_join_the_last_task_as_extra_runs() {
+        let dir = temp_dir("pool-multi-run");
+        let job = Job::<Slow>::new(
+            "pool",
+            vec![Task::new("t", P).thermalization(10).sweeps(400).binsize(10)],
+        );
+        let runner = Runner::<Slow>::new()
+            .dynamic()
+            .stale_claim_after(Duration::from_millis(400))
+            .max_runs_per_task(4);
+        let options = PoolOptions {
+            max_workers: 4,
+            load_aware: false,
+            period: Duration::from_millis(20),
+            verbose: false,
+            ..PoolOptions::default()
+        };
+        let result = Pool::new(&runner, options)
+            .run(
+                &job,
+                &RunOptions {
+                    checkpoint_dir: Some(dir.clone()),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.tasks.len(), 1);
+        let task = &result.tasks[0];
+        assert!(task.completed && task.measurement_sweeps == 400);
+        assert!(task.metadata["carlo_runs"] >= 2.0, "{:?}", task.metadata);
+        assert_eq!(task.observables["one"].mean, 1.0);
+        assert_eq!(runner.completed_tasks(&job, &dir).unwrap(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
